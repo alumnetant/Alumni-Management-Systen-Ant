@@ -2332,6 +2332,9 @@ export const AlumniProvider: React.FC<{ children: ReactNode }> = ({ children }) 
     setIsLoadingData(true);
     try {
       await triggerBackgroundSync();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('applet:refresh-feed'));
+      }
     } catch (err) {
       console.warn('Refresh data notice:', err);
     } finally {

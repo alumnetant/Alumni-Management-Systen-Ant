@@ -6,6 +6,8 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
   Camera,
+  Eye,
+  EyeOff,
   Globe,
   Megaphone,
   RefreshCw,
@@ -24,6 +26,14 @@ import { UnifiedPostComposer } from '../social/UnifiedPostComposer';
 import { useDeepLinkHighlight } from '../../hooks/useDeepLinkHighlight';
 import { getUserAvatar, handleUserAvatarError } from '../../lib/defaultImages';
 import { MobileEmptyState, MobileInput, MobileSkeleton } from '../mobile/MobilePrimitives';
+import {
+  FEED_REFRESH_EVENT,
+  getPersistedSeenSet
+} from '../../lib/seenFeedStorage';
+import {
+  useScrolledPostTracker,
+  useSeenFeedPreference
+} from '../../hooks/useSeenFeedPosts';
 import {
   canUserViewPost,
   comparePostsCreatedDesc,
@@ -70,8 +80,13 @@ export const InstitutionalSocialFeed: React.FC<InstitutionalSocialFeedProps> = (
   const missingPostNotifiedRef = useRef<string | null>(null);
 
   const sentinelRef = useRef<HTMLDivElement>(null);
+  const feedListRef = useRef<HTMLDivElement>(null);
   const seenIdsRef = useRef<Set<string>>(new Set());
   const deletedIdsRef = useRef<Set<string>>(new Set());
+  const hiddenAtLoadRef = useRef<Set<string>>(new Set());
+  const sessionExemptIdsRef = useRef<Set<string>>(new Set());
+
+  const { showSeen, toggleShowSeen, seenCount } = useSeenFeedPreference(currentUser?.uid);
 
   const canPublishPost = Boolean(
     currentUser &&
@@ -126,8 +141,15 @@ export const InstitutionalSocialFeed: React.FC<InstitutionalSocialFeedProps> = (
         .slice(0, 3);
 
       const pinnedSet = new Set(activePinned.map((p) => p.id));
+      const bypassSeen = showSeen || Boolean(searchQuery.trim());
       const nonPinned = filtered
-        .filter((p) => !pinnedSet.has(p.id))
+        .filter((p) => {
+          if (pinnedSet.has(p.id)) return false;
+          if (!bypassSeen && !sessionExemptIdsRef.current.has(p.id) && hiddenAtLoadRef.current.has(p.id)) {
+            return false;
+          }
+          return true;
+        })
         .sort(comparePostsCreatedDesc);
 
       const page = paginatePostsWithCursor(nonPinned, cursorStr, 10);
@@ -141,33 +163,60 @@ export const InstitutionalSocialFeed: React.FC<InstitutionalSocialFeedProps> = (
         latestPostAt: filtered.length > 0 ? [...filtered].sort(comparePostsCreatedDesc)[0].createdAt : null
       };
     },
-    [feedPosts, users, currentUser, alumniOnly, activeFilter, searchQuery]
+    [feedPosts, users, currentUser, alumniOnly, activeFilter, searchQuery, showSeen]
   );
 
   // Fetch page 1 or next cursor page
   const loadFeedPage = useCallback(
     async (cursorStr: string | null = null, append = false) => {
+      const bypassSeen = showSeen || Boolean(searchQuery.trim());
       if (append) {
         setIsFetchingMore(true);
       } else {
         setIsFetchingFirst(true);
         setLoadError(null);
         seenIdsRef.current = new Set();
+        hiddenAtLoadRef.current = bypassSeen ? new Set() : getPersistedSeenSet(currentUser?.uid);
       }
+
+      const excludedSeenIds = new Set<string>();
+      if (append) {
+        seenIdsRef.current.forEach((id) => excludedSeenIds.add(id));
+      }
+      if (!bypassSeen) {
+        hiddenAtLoadRef.current.forEach((id) => {
+          if (!sessionExemptIdsRef.current.has(id)) {
+            excludedSeenIds.add(id);
+          }
+        });
+      }
+      const seenList = Array.from(excludedSeenIds);
 
       const token = getAuthToken();
       if (token && !alumniOnly) {
         try {
-          const params = new URLSearchParams();
-          params.set('limit', '10');
-          if (activeFilter !== 'all') params.set('postType', activeFilter);
-          if (searchQuery.trim()) params.set('search', searchQuery.trim());
-          if (cursorStr) params.set('cursor', cursorStr);
-          if (append && seenIdsRef.current.size > 0) {
-            params.set('seenIds', Array.from(seenIdsRef.current).join(','));
+          let res: Response;
+          if (seenList.length > 0) {
+            res = await apiFetch('/api/feed/query', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                limit: 10,
+                postType: activeFilter !== 'all' ? activeFilter : undefined,
+                search: searchQuery.trim() || undefined,
+                cursor: cursorStr || undefined,
+                seenIds: seenList
+              })
+            });
+          } else {
+            const params = new URLSearchParams();
+            params.set('limit', '10');
+            if (activeFilter !== 'all') params.set('postType', activeFilter);
+            if (searchQuery.trim()) params.set('search', searchQuery.trim());
+            if (cursorStr) params.set('cursor', cursorStr);
+            res = await apiFetch(`/api/feed?${params.toString()}`);
           }
 
-          const res = await apiFetch(`/api/feed?${params.toString()}`);
           if (!res.ok) {
             throw new Error('Failed to load feed');
           }
@@ -177,7 +226,11 @@ export const InstitutionalSocialFeed: React.FC<InstitutionalSocialFeedProps> = (
             const pinned = dedupePostsById(data.pinnedPosts || []);
             const pinnedSet = new Set(pinned.map((p) => p.id));
             const regular = dedupePostsById(
-              (data.posts || []).filter((p) => !pinnedSet.has(p.id))
+              (data.posts || []).filter(
+                (p) =>
+                  !pinnedSet.has(p.id) &&
+                  (bypassSeen || sessionExemptIdsRef.current.has(p.id) || !hiddenAtLoadRef.current.has(p.id))
+              )
             );
             pinned.forEach((p) => seenIdsRef.current.add(p.id));
             regular.forEach((p) => seenIdsRef.current.add(p.id));
@@ -188,7 +241,11 @@ export const InstitutionalSocialFeed: React.FC<InstitutionalSocialFeedProps> = (
             setNewPostsAvailableCount(0);
           } else {
             const incoming = dedupePostsById(
-              (data.posts || []).filter((p) => !seenIdsRef.current.has(p.id))
+              (data.posts || []).filter(
+                (p) =>
+                  !seenIdsRef.current.has(p.id) &&
+                  (bypassSeen || sessionExemptIdsRef.current.has(p.id) || !hiddenAtLoadRef.current.has(p.id))
+              )
             );
             incoming.forEach((p) => seenIdsRef.current.add(p.id));
             setStreamPosts((prev) => {
@@ -218,7 +275,11 @@ export const InstitutionalSocialFeed: React.FC<InstitutionalSocialFeedProps> = (
         const pinned = dedupePostsById(localPage.pinnedPosts || []);
         const pinnedSet = new Set(pinned.map((p) => p.id));
         const regular = dedupePostsById(
-          (localPage.posts || []).filter((p) => !pinnedSet.has(p.id))
+          (localPage.posts || []).filter(
+            (p) =>
+              !pinnedSet.has(p.id) &&
+              (bypassSeen || sessionExemptIdsRef.current.has(p.id) || !hiddenAtLoadRef.current.has(p.id))
+          )
         );
         pinned.forEach((p) => seenIdsRef.current.add(p.id));
         regular.forEach((p) => seenIdsRef.current.add(p.id));
@@ -228,7 +289,11 @@ export const InstitutionalSocialFeed: React.FC<InstitutionalSocialFeedProps> = (
         setNewPostsAvailableCount(0);
       } else {
         const incoming = dedupePostsById(
-          (localPage.posts || []).filter((p) => !seenIdsRef.current.has(p.id))
+          (localPage.posts || []).filter(
+            (p) =>
+              !seenIdsRef.current.has(p.id) &&
+              (bypassSeen || sessionExemptIdsRef.current.has(p.id) || !hiddenAtLoadRef.current.has(p.id))
+          )
         );
         incoming.forEach((p) => seenIdsRef.current.add(p.id));
         setStreamPosts((prev) => {
@@ -241,13 +306,13 @@ export const InstitutionalSocialFeed: React.FC<InstitutionalSocialFeedProps> = (
       setIsFetchingFirst(false);
       setIsFetchingMore(false);
     },
-    [activeFilter, searchQuery, alumniOnly, buildLocalFeedPage, feedPosts.length]
+    [activeFilter, searchQuery, showSeen, alumniOnly, currentUser?.uid, buildLocalFeedPage, feedPosts.length]
   );
 
   // Initial load & filter reload
   useEffect(() => {
     void loadFeedPage(null, false);
-  }, [activeFilter, searchQuery, currentUser?.uid, currentUser?.blockedUsers?.length]);
+  }, [activeFilter, searchQuery, showSeen, currentUser?.uid, currentUser?.blockedUsers?.length]);
 
   // Synchronize optimistic context mutations (creations, reactions, comments, edits, deletes) into stream
   useEffect(() => {
@@ -323,12 +388,17 @@ export const InstitutionalSocialFeed: React.FC<InstitutionalSocialFeedProps> = (
       return mergedPinned;
     });
 
+    const bypassSeen = showSeen || Boolean(searchQuery.trim());
+    const isSuppressedAtLoad = (id: string) =>
+      !bypassSeen && !sessionExemptIdsRef.current.has(id) && hiddenAtLoadRef.current.has(id);
+
     setStreamPosts((prev) => {
       const updatedExisting = dedupePostsById(
         prev
           .filter((item) => {
             if (deletedIdsRef.current.has(item.id)) return false;
             if (contextPinnedIds.has(item.id)) return false;
+            if (isSuppressedAtLoad(item.id)) return false;
             const ctxItem = contextMap.get(item.id);
             if (!ctxItem) return true;
             return matchesFilter(ctxItem);
@@ -354,14 +424,15 @@ export const InstitutionalSocialFeed: React.FC<InstitutionalSocialFeedProps> = (
           (p) =>
             !deletedIdsRef.current.has(p.id) &&
             !contextPinnedIds.has(p.id) &&
-            !existingIds.has(p.id)
+            !existingIds.has(p.id) &&
+            !isSuppressedAtLoad(p.id)
         )
       ).sort(comparePostsCreatedDesc);
 
       newAdditions.forEach((p) => seenIdsRef.current.add(p.id));
       return dedupePostsById([...newAdditions, ...updatedExisting]);
     });
-  }, [feedPosts, users, currentUser, alumniOnly, activeFilter, searchQuery]);
+  }, [feedPosts, users, currentUser, alumniOnly, activeFilter, searchQuery, showSeen]);
 
   // Poll for new posts arriving while scrolling (banner instead of pushing scroll down)
   useEffect(() => {
@@ -440,6 +511,7 @@ export const InstitutionalSocialFeed: React.FC<InstitutionalSocialFeedProps> = (
 
   const handlePostShared = useCallback((shared: InstitutionalFeedPost) => {
     if (!shared?.id) return;
+    sessionExemptIdsRef.current.add(shared.id);
     seenIdsRef.current.add(shared.id);
     setStreamPosts((prev) =>
       dedupePostsById([shared, ...prev.filter((p) => p.id !== shared.id)])
@@ -479,6 +551,8 @@ export const InstitutionalSocialFeed: React.FC<InstitutionalSocialFeedProps> = (
       setSearchQuery('');
       clearDeepLinkTarget();
     }
+
+    sessionExemptIdsRef.current.add(targetId);
 
     if (isFetchingFirst) return;
 
@@ -564,6 +638,7 @@ export const InstitutionalSocialFeed: React.FC<InstitutionalSocialFeedProps> = (
   ]);
 
   const handleComposerPostCreated = useCallback((created: InstitutionalFeedPost) => {
+    sessionExemptIdsRef.current.add(created.id);
     seenIdsRef.current.add(created.id);
     if (created.isPinned && isPinActive(created)) {
       setPinnedPosts((prev) =>
@@ -577,7 +652,32 @@ export const InstitutionalSocialFeed: React.FC<InstitutionalSocialFeedProps> = (
     setLatestPostAt(created.createdAt);
   }, []);
 
+  const regularSignature = useMemo(
+    () => combinedVisibleIds.regular.map((p) => p.id).join(','),
+    [combinedVisibleIds.regular]
+  );
+
+  const { flushBeforeRefresh } = useScrolledPostTracker({
+    containerRef: feedListRef,
+    uid: currentUser?.uid,
+    enabled: !searchQuery.trim() && !isFetchingFirst,
+    itemSignature: regularSignature
+  });
+
+  useEffect(() => {
+    const handleRefreshEvent = () => {
+      flushBeforeRefresh();
+      void loadFeedPage(null, false);
+    };
+    window.addEventListener(FEED_REFRESH_EVENT, handleRefreshEvent);
+    return () => window.removeEventListener(FEED_REFRESH_EVENT, handleRefreshEvent);
+  }, [flushBeforeRefresh, loadFeedPage]);
+
   const showSkeleton = (propIsLoading ?? isLoadingData) || (isFetchingFirst && streamPosts.length === 0 && pinnedPosts.length === 0);
+  const isCaughtUpEmpty =
+    !searchQuery.trim() &&
+    !showSeen &&
+    (seenCount > 0 || hiddenAtLoadRef.current.size > 0);
 
   return (
     <div id="institutional-feed-container" className="w-full max-w-full space-y-0 lg:space-y-5">
@@ -616,7 +716,7 @@ export const InstitutionalSocialFeed: React.FC<InstitutionalSocialFeedProps> = (
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveFilter(tab.id as any)}
-                  className={`min-h-[44px] px-4 rounded-full text-[13px] font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                  className={`min-h-[44px] px-4 rounded-full text-[13px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                     active
                       ? 'bg-[#8B181B] dark:bg-[#E11D48] text-white'
                       : 'bg-[#F3F4F6] dark:bg-[#262626] text-[#111827] dark:text-[#FAFAFA]'
@@ -627,6 +727,19 @@ export const InstitutionalSocialFeed: React.FC<InstitutionalSocialFeedProps> = (
               );
             })}
           </div>
+          <button
+            type="button"
+            onClick={toggleShowSeen}
+            aria-pressed={showSeen}
+            className={`min-h-[44px] px-3.5 rounded-full text-[13px] font-semibold whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+              showSeen
+                ? 'bg-[#8B181B] dark:bg-[#E11D48] text-white'
+                : 'bg-[#F3F4F6] dark:bg-[#262626] text-[#111827] dark:text-[#FAFAFA]'
+            }`}
+          >
+            {showSeen ? <Eye className="w-3.5 h-3.5 shrink-0" /> : <EyeOff className="w-3.5 h-3.5 shrink-0" />}
+            <span>Show Seen</span>
+          </button>
         </div>
 
         <MobileInput
@@ -664,31 +777,47 @@ export const InstitutionalSocialFeed: React.FC<InstitutionalSocialFeedProps> = (
         </div>
 
         {/* Segmented Category Filter */}
-        <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-stone-100 dark:border-stone-800/80">
-          {[
-            { id: 'all', label: 'All Posts', icon: Globe },
-            { id: 'update', label: 'Updates', icon: Users },
-            { id: 'gallery', label: 'Campus Gallery', icon: Camera },
-            { id: 'announcement', label: 'Announcements', icon: Megaphone }
-          ].map((tab) => {
-            const Icon = tab.icon;
-            const active = activeFilter === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveFilter(tab.id as any)}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[36px] ${
-                  active
-                    ? 'bg-[#8B181B] text-white shadow-2xs'
-                    : 'bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 hover:bg-stone-200 dark:hover:bg-stone-700'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                <span>{tab.label}</span>
-              </button>
-            );
-          })}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-stone-100 dark:border-stone-800/80">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {[
+              { id: 'all', label: 'All Posts', icon: Globe },
+              { id: 'update', label: 'Updates', icon: Users },
+              { id: 'gallery', label: 'Campus Gallery', icon: Camera },
+              { id: 'announcement', label: 'Announcements', icon: Megaphone }
+            ].map((tab) => {
+              const Icon = tab.icon;
+              const active = activeFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveFilter(tab.id as any)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[36px] ${
+                    active
+                      ? 'bg-[#8B181B] text-white shadow-2xs'
+                      : 'bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 hover:bg-stone-200 dark:hover:bg-stone-700'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={toggleShowSeen}
+            aria-pressed={showSeen}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[36px] ${
+              showSeen
+                ? 'bg-[#8B181B] text-white shadow-2xs'
+                : 'bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 hover:bg-stone-200 dark:hover:bg-stone-700'
+            }`}
+          >
+            {showSeen ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+            <span>Show Seen</span>
+          </button>
         </div>
 
         {/* Unified Post Composer */}
@@ -765,58 +894,86 @@ export const InstitutionalSocialFeed: React.FC<InstitutionalSocialFeedProps> = (
           </button>
         </div>
       ) : combinedVisibleIds.pinned.length === 0 && combinedVisibleIds.regular.length === 0 ? (
-        <>
-          <div className="lg:hidden">
-            <MobileEmptyState
-              icon={<Globe className="w-6 h-6" />}
-              title="No posts yet"
-              description="Share a career milestone or campus photo to start the alumni timeline."
-              actionLabel={canPublishPost ? 'Create Post' : undefined}
-              onAction={
-                canPublishPost
-                  ? () => window.dispatchEvent(new CustomEvent('applet:open-mobile-create'))
-                  : undefined
-              }
-            />
-          </div>
-          <div className="hidden lg:block bg-white dark:bg-stone-900 rounded-2xl border border-stone-200 dark:border-stone-800 p-10 text-center space-y-2">
-            <Globe className="w-8 h-8 text-stone-300 dark:text-stone-600 mx-auto" />
-            <p className="text-sm font-bold text-stone-800 dark:text-stone-200">
-              Nothing to show yet, be the first to post
-            </p>
-            <p className="text-xs text-stone-400 dark:text-stone-500">
-              Share a career update or campus photo above to start the timeline.
-            </p>
-          </div>
-        </>
+        isCaughtUpEmpty ? null : (
+          <>
+            <div className="lg:hidden">
+              <MobileEmptyState
+                icon={<Globe className="w-6 h-6" />}
+                title={searchQuery.trim() ? 'No matching posts' : 'No posts yet'}
+                description={
+                  searchQuery.trim()
+                    ? `No posts matched "${searchQuery.trim()}".`
+                    : 'Share a career milestone or campus photo to start the alumni timeline.'
+                }
+                actionLabel={
+                  searchQuery.trim()
+                    ? 'Clear Search'
+                    : canPublishPost
+                    ? 'Create Post'
+                    : undefined
+                }
+                onAction={
+                  searchQuery.trim()
+                    ? () => setSearchQuery('')
+                    : canPublishPost
+                    ? () => window.dispatchEvent(new CustomEvent('applet:open-mobile-create'))
+                    : undefined
+                }
+              />
+            </div>
+            <div className="hidden lg:block bg-white dark:bg-stone-900 rounded-2xl border border-stone-200 dark:border-stone-800 p-10 text-center space-y-2">
+              <Globe className="w-8 h-8 text-stone-300 dark:text-stone-600 mx-auto" />
+              <p className="text-sm font-bold text-stone-800 dark:text-stone-200">
+                {searchQuery.trim()
+                  ? 'No matching posts found'
+                  : 'Nothing to show yet, be the first to post'}
+              </p>
+              <p className="text-xs text-stone-400 dark:text-stone-500">
+                {searchQuery.trim()
+                  ? 'Try adjusting your search keywords or category filter.'
+                  : 'Share a career update or campus photo above to start the timeline.'}
+              </p>
+            </div>
+          </>
+        )
       ) : (
-        <div className="space-y-0 lg:space-y-4">
-          {/* Pinned Admin Announcements (up to 3) */}
+        <div ref={feedListRef} className="space-y-0 lg:space-y-4">
+          {/* Pinned Admin Announcements (always visible, up to 3) */}
           {combinedVisibleIds.pinned.map((post) => (
-            <PostCard
+            <div
               key={`pinned-${post.id}`}
-              post={post}
-              highlighted={isHighlighted(post.id)}
-              onImageClick={(url, title) => setViewerImage({ url, title })}
-              onPostUpdated={handlePostUpdated}
-              onPostDeleted={handlePostDeleted}
-              onPostShared={handlePostShared}
-              onPostReported={handlePostReported}
-            />
+              data-feed-scroll-item={post.id}
+              data-feed-pinned="true"
+            >
+              <PostCard
+                post={post}
+                highlighted={isHighlighted(post.id)}
+                onImageClick={(url, title) => setViewerImage({ url, title })}
+                onPostUpdated={handlePostUpdated}
+                onPostDeleted={handlePostDeleted}
+                onPostShared={handlePostShared}
+                onPostReported={handlePostReported}
+              />
+            </div>
           ))}
 
           {/* Regular Feed Stream */}
           {combinedVisibleIds.regular.map((post) => (
-            <PostCard
+            <div
               key={post.id}
-              post={post}
-              highlighted={isHighlighted(post.id)}
-              onImageClick={(url, title) => setViewerImage({ url, title })}
-              onPostUpdated={handlePostUpdated}
-              onPostDeleted={handlePostDeleted}
-              onPostShared={handlePostShared}
-              onPostReported={handlePostReported}
-            />
+              data-feed-scroll-item={post.id}
+              data-feed-pinned="false"
+            >
+              <PostCard
+                post={post}
+                highlighted={isHighlighted(post.id)}
+                onImageClick={(url, title) => setViewerImage({ url, title })}
+                onPostUpdated={handlePostUpdated}
+                onPostDeleted={handlePostDeleted}
+                onPostShared={handlePostShared}
+                onPostReported={handlePostReported}
+              />
+            </div>
           ))}
 
           {/* Load More & Infinite Scroll Sentinel */}

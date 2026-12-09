@@ -18,9 +18,24 @@ import {
 } from '../types/feed';
 import { shareEventViaCapacitor } from '../services/nativeShareService';
 import { triggerHaptic } from '../services/hapticsService';
+import { FEED_REFRESH_EVENT, getPersistedSeenSet } from '../lib/seenFeedStorage';
+import { useSeenFeedPreference } from './useSeenFeedPosts';
 
 const SOCIAL_STORAGE_KEY_PREFIX = 'scc_feed_social_interactions_v4';
 const BATCH_SIZE = 10;
+
+export function filterSeenHighlightItems(
+  items: FeedItem[],
+  options: { showSeen: boolean; searchQuery: string; hiddenIds: Set<string> }
+): FeedItem[] {
+  if (options.showSeen || options.searchQuery.trim() || options.hiddenIds.size === 0) {
+    return items;
+  }
+  return items.filter((item) => {
+    if (item.metadata?.isPinned) return true;
+    return !options.hiddenIds.has(item.id);
+  });
+}
 
 interface LocalSocialMap {
   opportunityReactions: Record<string, { userReaction?: FeedReactionType; counts: Record<FeedReactionType, number> }>;
@@ -69,12 +84,30 @@ export function useAlumniFeed() {
   const [visibleCount, setVisibleCount] = useState<number>(BATCH_SIZE);
   const [isLoadingMore, setIsLoadingMore] = useState<boolean>(false);
 
+  const { showSeen, toggleShowSeen, seenCount } = useSeenFeedPreference(currentUser?.uid);
+  const [hiddenAtLoadSet, setHiddenAtLoadSet] = useState<Set<string>>(() =>
+    getShowSeenInitialSet(showSeen, currentUser?.uid)
+  );
+
   // Local storage for bookmark tracking, interacted event rotation, and opportunities social state
   const [localSocial, setLocalSocial] = useState<LocalSocialMap>(() => readLocalSocial(currentUser?.uid));
 
   useEffect(() => {
     setLocalSocial(readLocalSocial(currentUser?.uid));
   }, [currentUser?.uid]);
+
+  useEffect(() => {
+    setHiddenAtLoadSet(showSeen ? new Set() : getPersistedSeenSet(currentUser?.uid));
+  }, [showSeen, currentUser?.uid]);
+
+  useEffect(() => {
+    const handleRefresh = () => {
+      setHiddenAtLoadSet(showSeen ? new Set() : getPersistedSeenSet(currentUser?.uid));
+      setVisibleCount(BATCH_SIZE);
+    };
+    window.addEventListener(FEED_REFRESH_EVENT, handleRefresh);
+    return () => window.removeEventListener(FEED_REFRESH_EVENT, handleRefresh);
+  }, [showSeen, currentUser?.uid]);
 
   useEffect(() => {
     try {
@@ -84,10 +117,10 @@ export function useAlumniFeed() {
     }
   }, [localSocial, currentUser?.uid]);
 
-  // Reset pagination batch when tab or search changes
+  // Reset pagination batch when tab, search, or showSeen changes
   useEffect(() => {
     setVisibleCount(BATCH_SIZE);
-  }, [activeTab, searchQuery]);
+  }, [activeTab, searchQuery, showSeen]);
 
   // Aggregate and normalize all collections into FeedItem[]
   const rawFeedItems = useMemo<FeedItem[]>(() => {
@@ -270,6 +303,12 @@ export function useAlumniFeed() {
       return true;
     });
 
+    result = filterSeenHighlightItems(result, {
+      showSeen,
+      searchQuery,
+      hiddenIds: hiddenAtLoadSet
+    });
+
     // Search query matching
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase().trim();
@@ -292,7 +331,7 @@ export function useAlumniFeed() {
     return [...result].sort(
       (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
     );
-  }, [rawFeedItems, activeTab, searchQuery, localSocial.interactedEventIds]);
+  }, [rawFeedItems, activeTab, searchQuery, localSocial.interactedEventIds, showSeen, hiddenAtLoadSet]);
 
   // Infinite Scroll Paginated Slice
   const visibleFeed = useMemo(() => {
@@ -462,6 +501,9 @@ export function useAlumniFeed() {
     setActiveTab,
     searchQuery,
     setSearchQuery,
+    showSeen,
+    toggleShowSeen,
+    seenCount,
     visibleFeed,
     totalCount: filteredFeed.length,
     hasMore,
@@ -475,4 +517,8 @@ export function useAlumniFeed() {
     rsvpEvent: rsvpFeedEvent,
     markEventInteracted
   };
+}
+
+function getShowSeenInitialSet(showSeen: boolean, uid?: string): Set<string> {
+  return showSeen ? new Set() : getPersistedSeenSet(uid);
 }

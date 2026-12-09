@@ -212,6 +212,46 @@ export function createPostModerationRouter(deps: ModerationRouterDependencies): 
     }
   });
 
+  router.post('/feed/query', (req: Request, res: Response) => {
+    try {
+      const viewer = deps.verifyTokenOptional ? deps.verifyTokenOptional(req) : null;
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const cursor = typeof body.cursor === 'string' ? body.cursor : undefined;
+      const limit = body.limit !== undefined ? Number(body.limit) : undefined;
+      const postType = typeof body.postType === 'string' ? body.postType : undefined;
+      const search = typeof body.search === 'string' ? body.search : undefined;
+      const sortMode =
+        body.sortMode === 'chronological' || body.sortMode === 'relevance'
+          ? body.sortMode
+          : undefined;
+      const seenIds = Array.isArray(body.seenIds)
+        ? body.seenIds
+            .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+            .map((s) => s.trim())
+            .slice(-500)
+        : undefined;
+      const interactedAuthorIds = Array.isArray(body.interactedAuthorIds)
+        ? body.interactedAuthorIds
+            .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+            .map((s) => s.trim())
+            .slice(-200)
+        : undefined;
+
+      const result = engine.getMainFeed(viewer, {
+        cursor,
+        limit,
+        postType,
+        search,
+        sortMode,
+        seenIds,
+        interactedAuthorIds
+      });
+      res.json(result);
+    } catch (err) {
+      handleError(err, res);
+    }
+  });
+
   router.get('/feed/new-count', (req: Request, res: Response) => {
     try {
       const viewer = deps.verifyTokenOptional ? deps.verifyTokenOptional(req) : null;

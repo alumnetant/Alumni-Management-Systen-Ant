@@ -32,6 +32,8 @@ import { FeedSkeletonLoader } from './feed/FeedSkeletonLoader';
 import { FeedEmptyState } from './feed/FeedEmptyState';
 import { InstitutionalSocialFeed } from './InstitutionalSocialFeed';
 import { MobileSegmentedTabs } from '../mobile/MobilePrimitives';
+import { useScrolledPostTracker } from '../../hooks/useSeenFeedPosts';
+import { FEED_REFRESH_EVENT } from '../../lib/seenFeedStorage';
 
 export const DashboardView: React.FC = () => {
   const { currentUser, deepLinkTarget } = useAlumni();
@@ -41,6 +43,9 @@ export const DashboardView: React.FC = () => {
     setActiveTab,
     searchQuery,
     setSearchQuery,
+    showSeen,
+    toggleShowSeen,
+    seenCount,
     visibleFeed,
     totalCount,
     hasMore,
@@ -60,6 +65,29 @@ export const DashboardView: React.FC = () => {
 
   // Sentinel Ref for Infinite Scroll Observer
   const sentinelRef = useRef<HTMLDivElement>(null);
+  const highlightsListRef = useRef<HTMLDivElement>(null);
+
+  const highlightsSignature = useMemo(
+    () => visibleFeed.map((i) => i.id).join(','),
+    [visibleFeed]
+  );
+
+  const { flushBeforeRefresh } = useScrolledPostTracker({
+    containerRef: highlightsListRef,
+    uid: currentUser?.uid,
+    enabled: feedSection === 'highlights' && !searchQuery.trim(),
+    itemSignature: highlightsSignature
+  });
+
+  useEffect(() => {
+    const handleRefreshEvent = () => {
+      if (feedSection === 'highlights') {
+        flushBeforeRefresh();
+      }
+    };
+    window.addEventListener(FEED_REFRESH_EVENT, handleRefreshEvent);
+    return () => window.removeEventListener(FEED_REFRESH_EVENT, handleRefreshEvent);
+  }, [feedSection, flushBeforeRefresh]);
 
   // IntersectionObserver for Infinite Scroll
   useEffect(() => {
@@ -231,6 +259,8 @@ export const DashboardView: React.FC = () => {
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
             totalCount={totalCount}
+            showSeen={showSeen}
+            onToggleShowSeen={toggleShowSeen}
           />
 
           <main className="space-y-5">
@@ -239,22 +269,27 @@ export const DashboardView: React.FC = () => {
 
         {/* Feed Content Cards */}
         {visibleFeed.length === 0 ? (
-          <FeedEmptyState
-            activeTab={activeTab}
-            searchQuery={searchQuery}
-            onReset={() => {
-              setSearchQuery('');
-              setActiveTab('recent');
-            }}
-          />
+          !searchQuery.trim() && !showSeen && seenCount > 0 ? null : (
+            <FeedEmptyState
+              activeTab={activeTab}
+              searchQuery={searchQuery}
+              onReset={() => {
+                setSearchQuery('');
+                setActiveTab('recent');
+              }}
+            />
+          )
         ) : (
-          <div className="space-y-5">
+          <div ref={highlightsListRef} className="space-y-5">
             <AnimatePresence mode="popLayout">
               {visibleFeed.map((item) => {
+                const isPinnedAttr = item.metadata?.isPinned ? 'true' : 'false';
                 if (item.type === 'announcement') {
                   return (
                     <motion.div
                       key={item.id}
+                      data-feed-scroll-item={item.id}
+                      data-feed-pinned={isPinnedAttr}
                       layout
                       initial={{ opacity: 0, y: 8 }}
                       animate={{ opacity: 1, y: 0 }}
@@ -278,6 +313,8 @@ export const DashboardView: React.FC = () => {
                   return (
                     <motion.div
                       key={item.id}
+                      data-feed-scroll-item={item.id}
+                      data-feed-pinned={isPinnedAttr}
                       layout
                       initial={{ opacity: 0, y: 8 }}
                       animate={{ opacity: 1, y: 0 }}
@@ -301,6 +338,8 @@ export const DashboardView: React.FC = () => {
                   return (
                     <motion.div
                       key={item.id}
+                      data-feed-scroll-item={item.id}
+                      data-feed-pinned={isPinnedAttr}
                       layout
                       initial={{ opacity: 0, y: 8 }}
                       animate={{ opacity: 1, y: 0 }}
@@ -335,18 +374,6 @@ export const DashboardView: React.FC = () => {
 
         {/* Bottom Sentinel Trigger for Infinite Scroll */}
         <div ref={sentinelRef} className="h-6 w-full pointer-events-none" />
-
-        {/* End of Stream Marker */}
-        {!hasMore && visibleFeed.length > 0 && (
-          <div className="text-center py-8 text-stone-400 dark:text-stone-500 text-xs border-t border-stone-200/70 dark:border-stone-800 mt-6 space-y-1">
-            <p className="font-semibold text-stone-600 dark:text-stone-400">
-              You're all caught up on the Cecilian timeline!
-            </p>
-            <p className="text-[11px]">
-              Showing all {totalCount} updates across campus circulars, reunions, and peer achievements.
-            </p>
-          </div>
-        )}
           </main>
         </>
       )}
